@@ -1,8 +1,10 @@
-from flask import Flask, request
+from flask import Flask, request, jsonify
 import socket
 import pickle
 import threading
 import os
+import logging
+from datetime import datetime
 
 import torch
 import torch.nn as nn
@@ -10,6 +12,15 @@ import torch.nn.functional as F
 import numpy as np
 import gymnasium as gym
 from myenv.k8s_env import K8sEnv
+import config
+
+# 配置日志
+logging.basicConfig(
+    level=getattr(logging, config.LOG_LEVEL),
+    format='[%(asctime)s] %(levelname)s - %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+logger = logging.getLogger(__name__)
 
 # 添加线程锁保护共享资源
 pod_action = {}
@@ -17,134 +28,157 @@ pod_action_lock = threading.Lock()
 
 app = Flask(__name__)
 
-node1 = ("222.20.98.63", 5000)
-# node2 = ("192.168.1.116", 5000)
-# node3 = ("192.168.1.193", 5000)
-# node4 = ("192.168.1.199", 5000)
+# 从配置文件加载节点信息
+active_nodes = []
+node_sockets = []
 
-sock2Node1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock2Node1.connect(node1)
-print("[INFO] Connect to Node1 at {}".format(sock2Node1.getpeername()))
+for node_config in config.NODES:
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(5)  # 设置连接超时
+        sock.connect((node_config[0], node_config[1]))
+        node_sockets.append(sock)
+        active_nodes.append(node_config[2])
+        logger.info("[INFO] 连接到节点 {}:{} ({})".format(node_config[0], node_config[1], node_config[2]))
+    except Exception as e:
+        logger.error("[ERROR] 无法连接到节点 {}:{} - {}".format(node_config[0], node_config[1], e))
 
-# sock2Node2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-# sock2Node2.connect(node2)
-# print("[INFO] Connect to Node2 at {}".format(sock2Node2.getpeername()))
+if not node_sockets:
+    logger.warning("[WARNING] 没有可用的节点连接！")
 
-# sock2Node3 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-# sock2Node3.connect(node3)
-# print("[INFO] Connect to Node3 at {}".format(sock2Node3.getpeername()))
-
-# sock2Node4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-# sock2Node4.connect(node4)
-# print("[INFO] Connect to Node4 at {}".format(sock2Node4.getpeername()))
-
-# hyper parameters
-BATCH_SIZE = 32                                 # batch size
-LR = 0.01                                       # learning rate
-EPSILON = 0.9                                   # greedy policy
-GAMMA = 0.9                                     # reward discount
-TARGET_REPLACE_ITER = 100                       # update frequency
-MEMORY_CAPACITY = 100                          # capacity of memory pool
-LEARN_START_SIZE = 32                          # 开始训练所需的最小经验数量
-MODEL_SAVE_PATH = '../data/dqn_model.pth'      # 模型保存路径
-TRAIN_INTERVAL = 5                             # 每N个transition训练一次
-
-env = K8sEnv()
+env = K8sEnv(max_count=config.ENV_MAX_COUNT)
 N_ACTIONS = env.action_space.n
 N_STATES = env.observation_space.shape[0]
-# env.setsocks(sock2Node1, sock2Node2, sock2Node3, sock2Node4)
+
+# 如果环境支持设置socket，则设置（支持动态节点数）
+if hasattr(env, 'setsocks') and node_sockets:
+    env.setsocks(*node_sockets)
 
 class Net(nn.Module):
-    def __init__(self):
+    """改进的DQN网络结构：增加隐藏层深度"""
+    def __init__(self, n_states, n_actions, hidden_size_1, hidden_size_2):
         super(Net, self).__init__()
-
-        self.fc1 = nn.Linear(N_STATES, 50)
-        self.fc1.weight.data.normal_(0, 0.1)
-        self.out = nn.Linear(50, N_ACTIONS)
-        self.out.weight.data.normal_(0, 0.1)
+        
+        # 使用两层隐藏层，提高网络表达能力
+        self.fc1 = nn.Linear(n_states, hidden_size_1)
+        self.fc2 = nn.Linear(hidden_size_1, hidden_size_2)
+        self.out = nn.Linear(hidden_size_2, n_actions)
+        
+        # 使用Xavier初始化替代正态分布初始化
+        nn.init.xavier_uniform_(self.fc1.weight)
+        nn.init.xavier_uniform_(self.fc2.weight)
+        nn.init.xavier_uniform_(self.out.weight)
+        
+        # 初始化偏置为0
+        nn.init.constant_(self.fc1.bias, 0)
+        nn.init.constant_(self.fc2.bias, 0)
+        nn.init.constant_(self.out.bias, 0)
 
     def forward(self, x):
         x = F.relu(self.fc1(x))
+        x = F.relu(self.fc2(x))
         actions_value = self.out(x)
         return actions_value
 
 class DQN(object):
     def __init__(self):
-        self.eval_net, self.target_net = Net(), Net()
+        self.eval_net = Net(N_STATES, N_ACTIONS, config.HIDDEN_SIZE_1, config.HIDDEN_SIZE_2)
+        self.target_net = Net(N_STATES, N_ACTIONS, config.HIDDEN_SIZE_1, config.HIDDEN_SIZE_2)
         self.learn_step_counter = 0
         self.memory_counter = 0
-        self.memory = np.zeros((MEMORY_CAPACITY, N_STATES * 2 + 2))
-        # 使用Adam优化器更新评估网络参数，学习率为0.01
-        self.optimizer = torch.optim.Adam(self.eval_net.parameters(), lr=LR)
-        # 使用均方误差作为损失函数
-        self.loss_func = nn.MSELoss()
-        self.train_count = 0  # 训练次数计数器
+        self.memory = np.zeros((config.MEMORY_CAPACITY, N_STATES * 2 + 2))
+        # 使用Adam优化器，学习率从配置文件读取
+        self.optimizer = torch.optim.Adam(self.eval_net.parameters(), lr=config.LR)
+        # 使用Smooth L1 Loss替代MSE，对异常值更鲁棒
+        self.loss_func = nn.SmoothL1Loss()
+        self.train_count = 0
+        self.epsilon = config.EPSILON_START  # 当前epsilon值
         
         # 尝试加载已保存的模型
         self.load_model()
 
-    def choose_action(self, x):
+    def choose_action(self, x, training=True):
+        """选择动作，支持epsilon衰减"""
         x = torch.unsqueeze(torch.FloatTensor(x), 0)
-        if np.random.uniform() < EPSILON:
+        
+        # 在训练模式下使用epsilon-greedy策略，推理模式下直接选择最优动作
+        if training and np.random.uniform() < self.epsilon:
             actions_value = self.eval_net.forward(x)
-            # 90%概率选择最优动作（利用）
-            action = torch.max(actions_value, 1)[1].data.numpy()
-            action = action[0]
+            action = torch.max(actions_value, 1)[1].data.numpy()[0]
         else:
-            action = np.random.randint(0, N_ACTIONS)
-            # 10%概率随机选择动作（探索）
+            if training:
+                action = np.random.randint(0, N_ACTIONS)
+            else:
+                # 推理模式：选择最优动作
+                actions_value = self.eval_net.forward(x)
+                action = torch.max(actions_value, 1)[1].data.numpy()[0]
+        
         return action
+    
+    def update_epsilon(self):
+        """更新epsilon值（衰减策略）"""
+        self.epsilon = max(config.EPSILON_END, self.epsilon * config.EPSILON_DECAY)
 
     def store_transition(self, s, a, r, s_):
-        # 将状态、动作、奖励、下一状态水平拼接成一条经验
+        """存储经验到回放池"""
         transition = np.hstack((s, [a, r], s_))
-        index = self.memory_counter % MEMORY_CAPACITY
+        index = self.memory_counter % config.MEMORY_CAPACITY
         self.memory[index, :] = transition
         self.memory_counter += 1
 
     def learn(self):
         """训练DQN模型"""
         # 更新target network
-        if self.learn_step_counter % TARGET_REPLACE_ITER == 0:
+        if self.learn_step_counter % config.TARGET_REPLACE_ITER == 0:
             self.target_net.load_state_dict(self.eval_net.state_dict())
-            print('[INFO] Target network updated at step {}'.format(self.learn_step_counter))
+            logger.info('[INFO] Target network updated at step {}'.format(self.learn_step_counter))
         
         self.learn_step_counter += 1
 
         # 获取当前有效的经验数量
-        valid_memory_size = min(self.memory_counter, MEMORY_CAPACITY)
+        valid_memory_size = min(self.memory_counter, config.MEMORY_CAPACITY)
         
         # 如果经验不足，不进行训练
-        if valid_memory_size < BATCH_SIZE:
-            print('[WARNING] Not enough experience for training. Current: {}, Required: {}'.format(
-                valid_memory_size, BATCH_SIZE))
+        if valid_memory_size < config.BATCH_SIZE:
+            logger.warning('[WARNING] Not enough experience for training. Current: {}, Required: {}'.format(
+                valid_memory_size, config.BATCH_SIZE))
             return
 
         # 从有效经验中随机采样
-        sample_index = np.random.choice(valid_memory_size, BATCH_SIZE)
+        sample_index = np.random.choice(valid_memory_size, config.BATCH_SIZE, replace=False)
         b_memory = self.memory[sample_index, :]
         b_s = torch.FloatTensor(b_memory[:, :N_STATES])
         b_a = torch.LongTensor(b_memory[:, N_STATES:N_STATES+1].astype(int))
         b_r = torch.FloatTensor(b_memory[:, N_STATES+1:N_STATES+2])
         b_s_ = torch.FloatTensor(b_memory[:, -N_STATES:])
 
-        # 计算Q值
+        # 计算Q值（Double DQN改进：使用eval_net选择动作，target_net评估价值）
         q_eval = self.eval_net(b_s).gather(1, b_a)
-        q_next = self.target_net(b_s_).detach()
-        q_target = b_r + GAMMA * q_next.max(1)[0].view(BATCH_SIZE, 1)
+        
+        # Double DQN: 使用eval_net选择最优动作，target_net评估Q值
+        eval_act_next = self.eval_net(b_s_).detach().max(1)[1].view(config.BATCH_SIZE, 1)
+        q_next = self.target_net(b_s_).detach().gather(1, eval_act_next)
+        q_target = b_r + config.GAMMA * q_next
         
         # 计算损失并反向传播
         loss = self.loss_func(q_eval, q_target)
         self.optimizer.zero_grad()
+        
+        # 梯度裁剪，防止梯度爆炸
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.eval_net.parameters(), max_norm=1.0)
+        
         self.optimizer.step()
+        
+        # 更新epsilon
+        self.update_epsilon()
         
         self.train_count += 1
         
         # 每训练一定次数打印日志
         if self.train_count % 10 == 0:
-            print('[INFO] Training step: {}, Loss: {:.4f}, Memory size: {}'.format(
-                self.train_count, loss.item(), valid_memory_size))
+            logger.info('[INFO] Training step: {}, Loss: {:.4f}, Epsilon: {:.4f}, Memory size: {}'.format(
+                self.train_count, loss.item(), self.epsilon, valid_memory_size))
         
         # 定期保存模型
         if self.train_count % 50 == 0:
@@ -159,28 +193,30 @@ class DQN(object):
                 'learn_step_counter': self.learn_step_counter,
                 'memory_counter': self.memory_counter,
                 'memory': self.memory,
-                'train_count': self.train_count
-            }, MODEL_SAVE_PATH)
-            print('[INFO] Model saved to {}'.format(MODEL_SAVE_PATH))
+                'train_count': self.train_count,
+                'epsilon': self.epsilon
+            }, config.MODEL_SAVE_PATH)
+            logger.info('[INFO] Model saved to {}'.format(config.MODEL_SAVE_PATH))
         except Exception as e:
-            print('[ERROR] Failed to save model: {}'.format(e))
+            logger.error('[ERROR] Failed to save model: {}'.format(e))
 
     def load_model(self):
         """加载模型"""
-        if os.path.exists(MODEL_SAVE_PATH):
+        if os.path.exists(config.MODEL_SAVE_PATH):
             try:
-                checkpoint = torch.load(MODEL_SAVE_PATH)
+                checkpoint = torch.load(config.MODEL_SAVE_PATH, map_location='cpu')
                 self.eval_net.load_state_dict(checkpoint['eval_net'])
                 self.target_net.load_state_dict(checkpoint['target_net'])
                 self.learn_step_counter = checkpoint.get('learn_step_counter', 0)
                 self.memory_counter = checkpoint.get('memory_counter', 0)
                 self.memory = checkpoint.get('memory', self.memory)
                 self.train_count = checkpoint.get('train_count', 0)
-                print('[INFO] Model loaded from {}'.format(MODEL_SAVE_PATH))
+                self.epsilon = checkpoint.get('epsilon', config.EPSILON_START)
+                logger.info('[INFO] Model loaded from {}'.format(config.MODEL_SAVE_PATH))
             except Exception as e:
-                print('[ERROR] Failed to load model: {}'.format(e))
+                logger.error('[ERROR] Failed to load model: {}'.format(e))
         else:
-            print('[INFO] No saved model found, starting from scratch')
+            logger.info('[INFO] No saved model found, starting from scratch')
 
 class StepThread(threading.Thread):
     def __init__(self, func, dqn, env, state, action):
@@ -198,87 +234,137 @@ class StepThread(threading.Thread):
 
 def makeStep(dqn, env, state, action):
     """执行一步并训练模型"""
-    s_, r, done, info = env.step(action)
+    try:
+        s_, r, done, info = env.step(action)
 
-    # 存储经验
-    dqn.store_transition(state, action, r, s_)
+        # 存储经验
+        dqn.store_transition(state, action, r, s_)
 
-    # 如果经验池有足够数据，进行训练
-    if dqn.memory_counter >= LEARN_START_SIZE:
-        # 每TRAIN_INTERVAL个transition训练一次
-        if dqn.memory_counter % TRAIN_INTERVAL == 0:
-            dqn.learn()
-    else:
-        print('[INFO] Collecting experience: {}/{}'.format(dqn.memory_counter, LEARN_START_SIZE))
+        # 如果经验池有足够数据，进行训练
+        if dqn.memory_counter >= config.LEARN_START_SIZE:
+            # 每TRAIN_INTERVAL个transition训练一次
+            if dqn.memory_counter % config.TRAIN_INTERVAL == 0:
+                dqn.learn()
+        else:
+            logger.info('[INFO] Collecting experience: {}/{}'.format(dqn.memory_counter, config.LEARN_START_SIZE))
 
-    if env.count == 100:
-        with pod_action_lock:
-            pod_action.clear()
-        env.reset()
+        if env.count >= config.ENV_MAX_COUNT:
+            with pod_action_lock:
+                pod_action.clear()
+            env.reset()
 
-    # 定期保存经验数据（可选）
-    if dqn.memory_counter > 0 and dqn.memory_counter % 100 == 0:
-        try:
-            with open('transition.pkl', 'wb') as t_file:
-                pickle.dump(dqn.memory, t_file)
-        except Exception as e:
-            print('[ERROR] Failed to save transition: {}'.format(e))
+        # 定期保存经验数据（可选）
+        if dqn.memory_counter > 0 and dqn.memory_counter % 1000 == 0:
+            try:
+                with open(config.TRANSITION_SAVE_PATH, 'wb') as t_file:
+                    pickle.dump(dqn.memory, t_file)
+                logger.info('[INFO] Transition data saved')
+            except Exception as e:
+                logger.error('[ERROR] Failed to save transition: {}'.format(e))
+    except Exception as e:
+        logger.error('[ERROR] Error in makeStep: {}'.format(e))
 
 
-@app.route('/choose', methods = ['POST'])
+@app.route('/choose', methods=['POST'])
 def choose():
-    podname = request.form.get("podname")
-    print('[INFO] Get pod: {}'.format(podname))
+    """选择节点进行Pod调度"""
+    try:
+        podname = request.form.get("podname")
+        if not podname:
+            return jsonify({'error': 'podname is required'}), 400
+        
+        logger.info('[INFO] Get pod: {}'.format(podname))
 
-    # 使用锁保护共享资源
-    with pod_action_lock:
-        if podname in pod_action:
-            print('[INFO] This pod has been scheduled, action: {}'.format(pod_action[podname]))
-            return pod_action[podname]
+        # 使用锁保护共享资源
+        with pod_action_lock:
+            if podname in pod_action:
+                logger.info('[INFO] This pod has been scheduled, action: {}'.format(pod_action[podname]))
+                return pod_action[podname]
 
-    s = env.state
+        s = env.state.copy() if hasattr(env.state, 'copy') else list(env.state)
 
-    if podname.find('video') != -1:
-        s_pod = [100.0, 23.0, 11.25, 2.49, 0.0, 1.54]
-    elif podname.find('net') != -1:
-        s_pod = [54.0, 46.2, 80.04, 71.4, 0.0, 1.58]
-    elif podname.find('disk') != -1:
-        s_pod = [100.0, 22.96, 12.6, 2.73, 0.0, 86.26]
-    else:
-        s_pod = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        # 从配置文件获取Pod资源需求
+        s_pod = config.POD_RESOURCE_PROFILES['default']
+        for pod_type, profile in config.POD_RESOURCE_PROFILES.items():
+            if pod_type != 'default' and pod_type in podname.lower():
+                s_pod = profile
+                break
 
-    if len(s) == 24:
-        s = s + s_pod
-    else:
-        s[-6:] = s_pod
+        # 构建完整状态向量（节点状态 + Pod资源需求）
+        if len(s) == 24:
+            s = s + s_pod
+        else:
+            s = list(s)
+            s[-6:] = s_pod
 
-    action = ""
-    a = dqn.choose_action(s)
-    if a == 0:
-        action = "node1"
-    elif a == 1:
-        action = "node2"
-    elif a == 2:
-        action = "node3"
-    else:
-        action = "node4"
+        # 选择动作
+        a = dqn.choose_action(s, training=True)
+        
+        # 将动作映射到节点名
+        if a < len(active_nodes):
+            action = active_nodes[a]
+        else:
+            # 如果动作索引超出范围，默认选择第一个可用节点
+            action = active_nodes[0] if active_nodes else "node1"
+            logger.warning('[WARNING] Action {} out of range, using default: {}'.format(a, action))
 
-    with pod_action_lock:
-        pod_action[podname] = action
+        with pod_action_lock:
+            pod_action[podname] = action
 
-    thread = StepThread(makeStep, dqn, env, s, a)
-    thread.start()
+        # 异步执行step和训练
+        thread = StepThread(makeStep, dqn, env, s, a)
+        thread.daemon = True
+        thread.start()
 
-    print('[INFO] Action for Pod {} is: {}'.format(podname, action))
-    return action
+        logger.info('[INFO] Action for Pod {} is: {}'.format(podname, action))
+        return action
+    except Exception as e:
+        logger.error('[ERROR] Error in choose endpoint: {}'.format(e))
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/health', methods=['GET'])
+def health():
+    """健康检查接口"""
+    return jsonify({
+        'status': 'healthy',
+        'memory_counter': dqn.memory_counter,
+        'train_count': dqn.train_count,
+        'epsilon': dqn.epsilon,
+        'active_nodes': len(active_nodes)
+    })
+
+@app.route('/status', methods=['GET'])
+def status():
+    """获取DQN状态信息"""
+    return jsonify({
+        'memory_size': min(dqn.memory_counter, config.MEMORY_CAPACITY),
+        'memory_capacity': config.MEMORY_CAPACITY,
+        'train_count': dqn.train_count,
+        'epsilon': dqn.epsilon,
+        'learn_step_counter': dqn.learn_step_counter,
+        'active_nodes': active_nodes
+    })
 
 if __name__ == "__main__":
+    try:
+        dqn = DQN()
 
-    dqn = DQN()
+        s = env.reset()
 
-    s = env.reset()
+        logger.info("[INFO] Environment initialize...")
+        logger.info("[INFO] DQN will start training after collecting {} experiences".format(config.LEARN_START_SIZE))
+        logger.info("[INFO] Active nodes: {}".format(active_nodes))
+        logger.info("[INFO] Starting Flask server on {}:{}".format(config.FLASK_HOST, config.FLASK_PORT))
 
-    print("[INFO] Environment initialize...")
-    print("[INFO] DQN will start training after collecting {} experiences".format(LEARN_START_SIZE))
-
-    app.run(debug = False, host = "0.0.0.0", port=12345)
+        app.run(debug=config.FLASK_DEBUG, host=config.FLASK_HOST, port=config.FLASK_PORT)
+    except KeyboardInterrupt:
+        logger.info("[INFO] Shutting down...")
+    except Exception as e:
+        logger.error("[ERROR] Fatal error: {}".format(e))
+    finally:
+        # 关闭所有socket连接
+        for sock in node_sockets:
+            try:
+                sock.close()
+            except:
+                pass

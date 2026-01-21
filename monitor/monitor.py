@@ -2,9 +2,19 @@ import psutil
 import queue
 import time
 import threading
+import logging
 from prettytable import PrettyTable
 from flask import Flask, jsonify
 from waitress import serve
+
+# 配置日志
+logging.basicConfig(
+    level=logging.INFO,
+    format='[%(asctime)s] %(levelname)s - %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+logger = logging.getLogger(__name__)
+
 app = Flask(__name__)
 
 try:
@@ -12,7 +22,7 @@ try:
     GPU_AVAILABLE = True
 except ImportError:
     GPU_AVAILABLE = False
-    print("[WARNING] pynvml not found. GPU monitoring will be disabled.")
+    logger.warning("[WARNING] pynvml not found. GPU monitoring will be disabled.")
 
 #配置参数
 avgtime = 10  # 计算平均值的时间段，单位为秒
@@ -43,7 +53,7 @@ if GPU_AVAILABLE:
         gpu_mem_q = [queue.Queue(maxsize=QUEUE_SIZE) for _ in range(GPU_DEVICE_COUNT)]
     except Exception as e:
         GPU_AVAILABLE = False
-        print(f"[WARNING] Failed to initialize NVML: {e}")
+        logger.warning(f"[WARNING] Failed to initialize NVML: {e}")
 
 # GPU监控函数
 def getGpuInfo():
@@ -68,7 +78,7 @@ def getGpuInfo():
                 'mem_util': mem_util,
             })
     except Exception as e:
-        print(f"[ERROR] Failed to get GPU info: {e}")
+        logger.error(f"[ERROR] Failed to get GPU info: {e}")
         return []
     
     return gpu_info
@@ -118,14 +128,20 @@ def getGpuState(num):
     return gpu_utils, gpu_mems
 
 class MonitorThread(threading.Thread):
+    """监控线程基类"""
     def __init__(self, name, func):
         threading.Thread.__init__(self)
         self.name = name
         self.func = func
+        self.daemon = True  # 设置为守护线程
+        
     def run(self):
-        print('[INFO] Start the {} thread...'.format(self.name))
-        self.func()
-        print('[INFO] Exit the {} thread!'.format(self.name))
+        logger.info('[INFO] Start the {} thread...'.format(self.name))
+        try:
+            self.func()
+        except Exception as e:
+            logger.error('[ERROR] Error in {} thread: {}'.format(self.name, e))
+        logger.info('[INFO] Exit the {} thread!'.format(self.name))
 
 #获取CPU使用率（前1s平均利用率）
 def getCpuUsage():
@@ -133,10 +149,14 @@ def getCpuUsage():
 def cpuQueue():
     global cpu_q
     while True:
-        if cpu_q.full():
-            cpu_q.get()
-        cpu_q.put(getCpuUsage())
-        time.sleep(1)
+        try:
+            if cpu_q.full():
+                cpu_q.get()
+            cpu_q.put(getCpuUsage())
+            time.sleep(1)
+        except Exception as e:
+            logger.error('[ERROR] Error in CPU queue: {}'.format(e))
+            time.sleep(1)
 def getCpuState(num):
     global cpu_q
     state_list = list(cpu_q.queue)[-1 * num:]
@@ -149,10 +169,14 @@ def getMemUsage():
 def memQueue():
     global mem_q
     while True:
-        if mem_q.full():
-            mem_q.get()
-        mem_q.put(getMemUsage())
-        time.sleep(1)
+        try:
+            if mem_q.full():
+                mem_q.get()
+            mem_q.put(getMemUsage())
+            time.sleep(1)
+        except Exception as e:
+            logger.error('[ERROR] Error in MEM queue: {}'.format(e))
+            time.sleep(1)
 def getMemState(num):
     global mem_q
     state_list = list(mem_q.queue)[-1 * num:]
@@ -180,11 +204,15 @@ def getNetUsage():
 def netQueue():
     global net_q
     while True:
-        if net_q.full():
-            net_q.get()
-        recv, tran = getNetUsage()
-        net_q.put([recv, tran])
-        time.sleep(1)
+        try:
+            if net_q.full():
+                net_q.get()
+            recv, tran = getNetUsage()
+            net_q.put([recv, tran])
+            time.sleep(1)
+        except Exception as e:
+            logger.error('[ERROR] Error in NET queue: {}'.format(e))
+            time.sleep(1)
 def getNetState(num):
     global net_q
     state_list = list(net_q.queue)[-1 * num:]
@@ -219,11 +247,15 @@ def getIORate():
 def ioQueue():
     global io_q
     while True:
-        if io_q.full():
-            io_q.get()
-        read, write = getIORate()
-        io_q.put([read, write])
-        time.sleep(1)
+        try:
+            if io_q.full():
+                io_q.get()
+            read, write = getIORate()
+            io_q.put([read, write])
+            time.sleep(1)
+        except Exception as e:
+            logger.error('[ERROR] Error in IO queue: {}'.format(e))
+            time.sleep(1)
 def getIOState(num):
     global io_q
     state_list = list(io_q.queue)[-1 * num:]
@@ -240,59 +272,71 @@ def getIOState(num):
 def getState():
     '''
     获取当前系统资源状态
-    :return: cpu_state, mem_state, in_state, out_state, read_state, write_state, gpu_utils, gpu_mems
+    :return: JSON格式的资源状态信息
     '''
-    cpu_state = getCpuState(avgtime)
-    mem_state = getMemState(avgtime)
-    in_state, out_state = getNetState(avgtime)
-    read_state, write_state = getIOState(avgtime)
-    # gpu_utils, gpu_mems = getGpuState(avgtime)  
-    table = PrettyTable(["CPU Usage", "Memory Usage", "Traffic In", "Traffic Out", "Read Rate", "Write Rate"])
-    table.add_row(["{}%".format(cpu_state), "{}%".format(mem_state), "{}KB/s".format(in_state), "{}KB/s".format(out_state), "{}KB/s".format(read_state), "{}KB/s".format(write_state)])
-    print(table)
-    return jsonify({
-        'cpu_usage': cpu_state,
-        'memory_usage': mem_state,
-        'network_in': in_state,
-        'network_out': out_state,
-        'disk_read': read_state,
-        'disk_write': write_state
-        # 'gpu_usage': gpu_utils,
-        # 'gpu_mem': gpu_mems
-    })
+    try:
+        cpu_state = getCpuState(avgtime)
+        mem_state = getMemState(avgtime)
+        in_state, out_state = getNetState(avgtime)
+        read_state, write_state = getIOState(avgtime)
+        
+        # 打印表格（可选，用于调试）
+        table = PrettyTable(["CPU Usage", "Memory Usage", "Traffic In", "Traffic Out", "Read Rate", "Write Rate"])
+        table.add_row(["{}%".format(cpu_state), "{}%".format(mem_state), "{}KB/s".format(in_state), 
+                      "{}KB/s".format(out_state), "{}KB/s".format(read_state), "{}KB/s".format(write_state)])
+        logger.debug("\n" + str(table))
+        
+        return jsonify({
+            'cpu_usage': cpu_state,
+            'memory_usage': mem_state,
+            'network_in': in_state,
+            'network_out': out_state,
+            'disk_read': read_state,
+            'disk_write': write_state
+        })
+    except Exception as e:
+        logger.error('[ERROR] Error getting metrics: {}'.format(e))
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/health', methods=['GET'])
+def health():
+    """健康检查接口"""
+    return jsonify({'status': 'healthy'})
 
 def monitorInit():
-    print('[INFO] Waiting for monitor initialization...')
-    global cpu_q
+    """等待监控数据队列初始化"""
+    logger.info('[INFO] Waiting for monitor initialization...')
     while(cpu_q.qsize() < avgtime or mem_q.qsize() < avgtime or net_q.qsize() < avgtime or io_q.qsize() < avgtime):
         time.sleep(1)
-    print('[INFO] Monitor initialize over!')
+    logger.info('[INFO] Monitor initialize over!')
     return
 
 
 if __name__ == '__main__':
-    cpuThread = MonitorThread("CPU-Monitor", cpuQueue)
-    memThread = MonitorThread("MEM-Monitor", memQueue)
-    netThread = MonitorThread("NET-Monitor", netQueue)
-    ioThread = MonitorThread("IO-Monitor", ioQueue)
-    # 添加GPU监控线程（如果GPU可用）
-    # if GPU_AVAILABLE:
-    #     gpuThread = MonitorThread("GPU-Monitor", gpuQueue)
-    #     gpuThread.daemon = True
-    #     gpuThread.start()
+    try:
+        # 创建监控线程（已经设置为守护线程）
+        cpuThread = MonitorThread("CPU-Monitor", cpuQueue)
+        memThread = MonitorThread("MEM-Monitor", memQueue)
+        netThread = MonitorThread("NET-Monitor", netQueue)
+        ioThread = MonitorThread("IO-Monitor", ioQueue)
+        
+        # 添加GPU监控线程（如果GPU可用）
+        if GPU_AVAILABLE:
+            gpuThread = MonitorThread("GPU-Monitor", gpuQueue)
+            gpuThread.start()
 
-    # 设置为守护线程，确保程序能正常退出
-    cpuThread.daemon = True
-    memThread.daemon = True
-    netThread.daemon = True
-    ioThread.daemon = True
+        # 启动监控线程
+        cpuThread.start()
+        memThread.start()
+        netThread.start()
+        ioThread.start()
+       
+        # 等待监控数据初始化
+        monitorInit()
 
-    cpuThread.start()
-    memThread.start()
-    netThread.start()
-    ioThread.start()
-   
-    monitorInit()
-
-    print("Starting server on port 5000...")
-    serve(app, host='0.0.0.0', port=5000)
+        logger.info("Starting server on port 5000...")
+        serve(app, host='0.0.0.0', port=5000)
+    except KeyboardInterrupt:
+        logger.info("[INFO] Shutting down monitor server...")
+    except Exception as e:
+        logger.error("[ERROR] Fatal error: {}".format(e))
