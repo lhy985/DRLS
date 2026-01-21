@@ -32,29 +32,58 @@ app = Flask(__name__)
 
 # 从配置文件加载节点信息
 active_nodes = []
-node_sockets = []
+node_addresses = []
 
 for node_config in config.NODES:
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(5)  # 设置连接超时
-        sock.connect((node_config[0], node_config[1]))
-        node_sockets.append(sock)
-        active_nodes.append(node_config[2])
-        logger.info("[INFO] 连接到节点 {}:{} ({})".format(node_config[0], node_config[1], node_config[2]))
+        host, port, node_name = node_config
+        # 测试HTTP连接是否可用
+        import requests
+        url = "http://{}:{}/health".format(host, port)
+        response = requests.get(url, timeout=5)
+        if response.status_code == 200:
+            node_addresses.append((host, port))
+            active_nodes.append(node_name)
+            logger.info("[INFO] 节点 {}:{} ({}) HTTP连接正常".format(host, port, node_name))
+        else:
+            logger.warning("[WARNING] 节点 {}:{} ({}) HTTP健康检查失败，状态码: {}".format(
+                host, port, node_name, response.status_code))
+    except requests.exceptions.RequestException as e:
+        logger.error("[ERROR] 无法连接到节点 {}:{} - HTTP请求失败: {}".format(
+            node_config[0], node_config[1], e))
     except Exception as e:
-        logger.error("[ERROR] 无法连接到节点 {}:{} - {}".format(node_config[0], node_config[1], e))
+        logger.error("[ERROR] 节点配置错误 {}:{} - {}".format(node_config[0], node_config[1], e))
 
-if not node_sockets:
+if not node_addresses:
     logger.warning("[WARNING] 没有可用的节点连接！")
 
 env = K8sEnv(max_count=config.ENV_MAX_COUNT)
 N_ACTIONS = env.action_space.n
 N_STATES = env.observation_space.shape[0]
 
-# 如果环境支持设置socket，则设置（支持动态节点数）
-if hasattr(env, 'setsocks') and node_sockets:
-    env.setsocks(*node_sockets)
+# 设置节点地址（支持动态节点数）
+if hasattr(env, 'set_node_addresses') and node_addresses:
+    env.set_node_addresses(*node_addresses)
+elif hasattr(env, 'setsocks') and node_addresses:
+    # 兼容旧接口：创建临时socket用于获取地址信息
+    # 注意：实际通信仍使用HTTP
+    temp_socks = []
+    for addr in node_addresses:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(1)
+            sock.connect(addr)
+            temp_socks.append(sock)
+        except:
+            pass
+    if temp_socks:
+        env.setsocks(*temp_socks)
+        # 关闭临时socket
+        for sock in temp_socks:
+            try:
+                sock.close()
+            except:
+                pass
 
 class Net(nn.Module):
     """改进的DQN网络结构：增加隐藏层深度"""
@@ -183,7 +212,7 @@ class DQN(object):
                 logger.info('[INFO] Loaded training history with {} records'.format(
                     len(self.training_history['train_count'])))
             except Exception as e:
-                logg
+                logger.warning('[WARNING] Failed to load training history: {}'.format(e))
     
     def check_convergence(self):
         """检查模型是否收敛"""
@@ -538,9 +567,5 @@ if __name__ == "__main__":
     except Exception as e:
         logger.error("[ERROR] Fatal error: {}".format(e))
     finally:
-        # 关闭所有socket连接
-        for sock in node_sockets:
-            try:
-                sock.close()
-            except:
-                pass
+        # HTTP连接由requests库自动管理，无需手动关闭
+        logger.info("[INFO] Cleanup completed")

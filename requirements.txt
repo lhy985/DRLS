@@ -1,4 +1,6 @@
 blinker==1.9.0
+certifi==2026.1.4
+charset-normalizer==3.4.4
 click==8.3.1
 cloudpickle==3.1.2
 Farama-Notifications==0.0.4
@@ -6,6 +8,7 @@ filelock==3.20.3
 Flask==3.1.2
 fsspec==2026.1.0
 gymnasium==1.2.3
+idna==3.11
 itsdangerous==2.2.0
 Jinja2==3.1.6
 MarkupSafe==3.0.3
@@ -29,10 +32,12 @@ nvidia-nvshmem-cu12==3.3.20
 nvidia-nvtx-cu12==12.8.90
 prettytable==3.17.0
 psutil==7.2.1
+requests==2.32.5
 sympy==1.14.0
 torch==2.9.1
 triton==3.5.1
 typing_extensions==4.15.0
+urllib3==2.6.3
 waitress==3.0.2
 wcwidth==0.2.14
 Werkzeug==3.1.5

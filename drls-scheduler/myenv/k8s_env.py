@@ -3,42 +3,72 @@ import socket
 import numpy as np
 import time
 import logging
+import requests
+from urllib.parse import urljoin
 
 logger = logging.getLogger(__name__)
 
-def getNodeState(sock, node, retry=3, timeout=5):
+def getNodeState(node_address, node, retry=3, timeout=5):
 	"""
-	获取节点状态，支持重试机制
-	:param sock: socket连接
+	通过HTTP请求获取节点状态，支持重试机制
+	:param node_address: 节点地址元组 (host, port) 或完整URL字符串
 	:param node: 节点名称
 	:param retry: 重试次数
 	:param timeout: 超时时间（秒）
-	:return: 节点状态列表
+	:return: 节点状态列表 [cpu, mem, network_in, network_out, disk_read, disk_write]
 	"""
 	for attempt in range(retry):
 		try:
-			# 设置超时
-			sock.settimeout(timeout)
-			sock.send("getState".encode("utf-8"))
-			msg = sock.recv(2048)
+			# 构建请求URL
+			if isinstance(node_address, tuple):
+				host, port = node_address
+				url = "http://{}:{}/metrics".format(host, port)
+			else:
+				url = node_address if node_address.startswith('http') else "http://" + node_address + "/metrics"
 			
-			if not msg:
-				raise socket.error("Received empty message")
+			# 发送HTTP GET请求
+			response = requests.get(url, timeout=timeout)
+			response.raise_for_status()  # 如果状态码不是200，抛出异常
 			
-			msg_str = str(msg, encoding="utf-8")
-			# 移除首尾可能的括号或空白字符
-			msg_str = msg_str.strip().strip('[]()').strip()
-			msg_list = msg_str.split(",")
-			msg = [float(item.strip()) for item in msg_list if item.strip()]
+			# 解析JSON响应
+			data = response.json()
 			
-			if len(msg) < 6:
-				raise ValueError("Incomplete state data: expected 6 values, got {}".format(len(msg)))
+			# 从JSON中提取指标，按照monitor.py返回的格式
+			# monitor.py返回: cpu_usage, memory_usage, network_in, network_out, disk_read, disk_write
+			node_state = [
+				float(data.get('cpu_usage', 0.0)),      # CPU使用率 (%)
+				float(data.get('memory_usage', 0.0)),  # 内存使用率 (%)
+				float(data.get('network_in', 0.0)),   # 网络接收 (KB/s)
+				float(data.get('network_out', 0.0)),   # 网络发送 (KB/s)
+				float(data.get('disk_read', 0.0)),      # 磁盘读 (KB/s)
+				float(data.get('disk_write', 0.0))     # 磁盘写 (KB/s)
+			]
 			
-			return msg[:6]  # 确保只返回6个值
-		except (socket.error, ValueError, UnicodeDecodeError) as e:
-			logger.warning("[WARNING] 获取节点 {} 状态失败 (尝试 {}/{}): {}".format(node, attempt + 1, retry, e))
+			if len(node_state) < 6:
+				raise ValueError("Incomplete state data: expected 6 values, got {}".format(len(node_state)))
+			
+			return node_state[:6]  # 确保只返回6个值
+			
+		except requests.exceptions.RequestException as e:
+			logger.warning("[WARNING] 获取节点 {} 状态失败 (尝试 {}/{}): HTTP请求错误 - {}".format(
+				node, attempt + 1, retry, str(e)))
 			if attempt == retry - 1:
-				# 最后一次尝试失败，返回默认值
+				logger.error("[ERROR] 无法获取节点 {} 状态，使用默认值".format(node))
+				return [0.0] * 6
+			time.sleep(0.5)  # 等待后重试
+			
+		except (ValueError, KeyError) as e:
+			logger.warning("[WARNING] 获取节点 {} 状态失败 (尝试 {}/{}): 数据解析错误 - {}".format(
+				node, attempt + 1, retry, str(e)))
+			if attempt == retry - 1:
+				logger.error("[ERROR] 无法解析节点 {} 状态数据，使用默认值".format(node))
+				return [0.0] * 6
+			time.sleep(0.1)  # 短暂等待后重试
+			
+		except Exception as e:
+			logger.warning("[WARNING] 获取节点 {} 状态失败 (尝试 {}/{}): 未知错误 - {}".format(
+				node, attempt + 1, retry, str(e)))
+			if attempt == retry - 1:
 				logger.error("[ERROR] 无法获取节点 {} 状态，使用默认值".format(node))
 				return [0.0] * 6
 			time.sleep(0.1)  # 短暂等待后重试
@@ -57,12 +87,33 @@ class K8sEnv(core.Env):
 		self.state = np.zeros(30, dtype=np.float32)
 		self.isDone = False
 
-		# TCP connections - 支持动态节点数
-		self.socks = []
+		# 节点地址列表 - 存储 (host, port) 元组或URL字符串
+		self.node_addresses = []
 
+	def set_node_addresses(self, *addresses):
+		"""
+		设置节点地址，支持可变数量的节点
+		:param addresses: 节点地址列表，每个地址可以是 (host, port) 元组或URL字符串
+		"""
+		self.node_addresses = list(addresses)
+	
 	def setsocks(self, *socks):
-		"""设置socket连接，支持可变数量的节点"""
-		self.socks = list(socks)
+		"""
+		兼容旧接口：将socket连接转换为节点地址
+		注意：此方法假设socket已连接到节点，但实际使用HTTP请求
+		"""
+		# 如果传入的是socket对象，尝试获取对端地址
+		addresses = []
+		for sock in socks:
+			try:
+				# 尝试获取socket的对端地址
+				peername = sock.getpeername()
+				addresses.append(peername)  # (host, port)
+			except:
+				# 如果无法获取，使用默认端口5000
+				logger.warning("[WARNING] 无法从socket获取节点地址，使用默认配置")
+				addresses.append(("localhost", 5000))
+		self.node_addresses = addresses
 
 
 	def _normalize_state(self, node_state, node_idx):
@@ -93,21 +144,26 @@ class K8sEnv(core.Env):
 	# 获取环境状态,并归一化
 	def getState(self):
 		"""获取所有节点的状态并归一化"""
-		num_nodes = len(self.socks) if self.socks else 4
+		num_nodes = len(self.node_addresses) if self.node_addresses else 4
 		
-		# 确保有足够的socket连接
-		if not self.socks or len(self.socks) < num_nodes:
-			logger.warning("[WARNING] Socket连接不足，使用默认状态")
+		# 确保有足够的节点地址配置
+		if not self.node_addresses or len(self.node_addresses) < num_nodes:
+			logger.warning("[WARNING] 节点地址配置不足，使用默认状态")
 			self.state = np.zeros(30, dtype=np.float32)
 			return
 		
-		# 获取每个节点的状态
+		# 获取每个节点的状态（通过HTTP请求）
 		node_states = []
-		for i, sock in enumerate(self.socks[:4]):  # 最多支持4个节点
+		for i, node_addr in enumerate(self.node_addresses[:4]):  # 最多支持4个节点
 			node_name = "Node{}".format(i + 1)
-			raw_state = getNodeState(sock, node_name)
-			normalized_state = self._normalize_state(raw_state, i)
-			node_states.append(normalized_state)
+			try:
+				raw_state = getNodeState(node_addr, node_name)
+				normalized_state = self._normalize_state(raw_state, i)
+				node_states.append(normalized_state)
+			except Exception as e:
+				logger.error("[ERROR] 获取节点 {} 状态失败: {}".format(node_name, e))
+				# 失败时使用零状态
+				node_states.append([0.0] * 6)
 		
 		# 如果节点数不足4个，用零填充
 		while len(node_states) < 4:
@@ -188,9 +244,6 @@ class K8sEnv(core.Env):
 		if self.viewer:
 			self.viewer.close()
 
-		# 关闭所有socket连接
-		for sock in self.socks:
-			try:
-				sock.close()
-			except:
-				pass
+		# HTTP连接不需要显式关闭，requests会自动管理连接池
+		# 清空节点地址列表
+		self.node_addresses = []
