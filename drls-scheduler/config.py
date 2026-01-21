@@ -25,6 +25,8 @@ DATA_DIR = os.path.join(BASE_DIR, 'data')
 MODEL_SAVE_PATH = os.path.join(DATA_DIR, 'dqn_model.pth')
 TRANSITION_SAVE_PATH = os.path.join(DATA_DIR, 'transition.pkl')
 REWARD_LOG_PATH = os.path.join(DATA_DIR, 'reward.log')
+TRAINING_HISTORY_PATH = os.path.join(DATA_DIR, 'training_history.json')
+METRICS_CSV_PATH = os.path.join(DATA_DIR, 'training_metrics.csv')
 
 # 确保数据目录存在
 os.makedirs(DATA_DIR, exist_ok=True)

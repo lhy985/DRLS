@@ -4,6 +4,8 @@ import pickle
 import threading
 import os
 import logging
+import json
+import csv
 from datetime import datetime
 
 import torch
@@ -97,6 +99,148 @@ class DQN(object):
         # 尝试加载已保存的模型
         self.load_model()
 
+        # 训练历史记录
+        self.training_history = {
+            'loss': [],
+            'reward': [],
+            'epsilon': [],
+            'q_mean': [],
+            'q_max': [],
+            'train_count': [],
+            'timestamp': []
+        }
+        
+        # 加载历史记录
+        self.load_training_history()
+        
+        # 收敛判断相关
+        self.convergence_window = 100  # 用于判断收敛的窗口大小
+        self.convergence_threshold = 0.01  # 损失变化阈值
+
+    def record_training_metrics(self, loss, q_eval=None):
+        """记录训练指标"""
+        metrics = {
+            'train_count': self.train_count,
+            'loss': float(loss.item()),
+            'epsilon': float(self.epsilon),
+            'memory_size': min(self.memory_counter, config.MEMORY_CAPACITY),
+            'timestamp': datetime.now().isoformat()
+        }
+        
+        if q_eval is not None:
+            metrics['q_mean'] = float(q_eval.mean().item())
+            metrics['q_max'] = float(q_eval.max().item())
+        
+        # 添加到历史记录
+        self.training_history['loss'].append(metrics['loss'])
+        self.training_history['epsilon'].append(metrics['epsilon'])
+        self.training_history['train_count'].append(metrics['train_count'])
+        self.training_history['timestamp'].append(metrics['timestamp'])
+        
+        if 'q_mean' in metrics:
+            self.training_history['q_mean'].append(metrics['q_mean'])
+            self.training_history['q_max'].append(metrics['q_max'])
+        
+        # 保存到CSV（追加模式）
+        self.save_metrics_to_csv(metrics)
+        
+        # 每10次训练保存一次完整历史（JSON）
+        if self.train_count % 10 == 0:
+            self.save_training_history()
+
+    def record_reward(self, reward):
+        """记录奖励"""
+        self.training_history['reward'].append(float(reward))
+    
+    def save_metrics_to_csv(self, metrics):
+        """保存指标到CSV文件"""
+        csv_file = config.METRICS_CSV_PATH
+        file_exists = os.path.exists(csv_file)
+        
+        try:
+            with open(csv_file, 'a', newline='') as f:
+                writer = csv.DictWriter(f, fieldnames=metrics.keys())
+                if not file_exists:
+                    writer.writeheader()
+                writer.writerow(metrics)
+        except Exception as e:
+            logger.error('[ERROR] Failed to save metrics to CSV: {}'.format(e))
+    
+    def save_training_history(self):
+        """保存训练历史到JSON"""
+        try:
+            with open(config.TRAINING_HISTORY_PATH, 'w') as f:
+                json.dump(self.training_history, f, indent=2)
+        except Exception as e:
+            logger.error('[ERROR] Failed to save training history: {}'.format(e))
+    
+    def load_training_history(self):
+        """加载训练历史"""
+        if os.path.exists(config.TRAINING_HISTORY_PATH):
+            try:
+                with open(config.TRAINING_HISTORY_PATH, 'r') as f:
+                    self.training_history = json.load(f)
+                logger.info('[INFO] Loaded training history with {} records'.format(
+                    len(self.training_history['train_count'])))
+            except Exception as e:
+                logg
+    
+    def check_convergence(self):
+        """检查模型是否收敛"""
+        if len(self.training_history['loss']) < self.convergence_window:
+            return False, "Not enough data"
+        
+        # 获取最近N个loss值
+        recent_losses = self.training_history['loss'][-self.convergence_window:]
+        
+        # 计算loss的均值和标准差
+        mean_loss = np.mean(recent_losses)
+        std_loss = np.std(recent_losses)
+        
+        # 计算loss的变化率（最近一半 vs 前一半）
+        first_half = recent_losses[:self.convergence_window//2]
+        second_half = recent_losses[self.convergence_window//2:]
+        
+        mean_first = np.mean(first_half)
+        mean_second = np.mean(second_half)
+        
+        # 如果loss变化很小，认为收敛
+        loss_change = abs(mean_first - mean_second) / (mean_first + 1e-8)
+        
+        is_converged = loss_change < self.convergence_threshold and std_loss < mean_loss * 0.1
+        
+        info = {
+            'is_converged': is_converged,
+            'mean_loss': float(mean_loss),
+            'std_loss': float(std_loss),
+            'loss_change': float(loss_change),
+            'recent_window': self.convergence_window
+        }
+        
+        return is_converged, info
+
+    def get_training_stats(self):
+        """获取训练统计信息"""
+        if not self.training_history['loss']:
+            return {}
+        
+        recent_rewards = self.training_history['reward'][-100:] if self.training_history['reward'] else []
+        
+        stats = {
+            'total_train_steps': self.train_count,
+            'total_experiences': self.memory_counter,
+            'current_epsilon': float(self.epsilon),
+            'avg_loss_recent': float(np.mean(self.training_history['loss'][-100:])) if self.training_history['loss'] else 0,
+            'avg_reward_recent': float(np.mean(recent_rewards)) if recent_rewards else 0,
+            'best_reward': float(max(recent_rewards)) if recent_rewards else 0,
+        }
+        
+        # 收敛状态
+        is_converged, conv_info = self.check_convergence()
+        stats['convergence'] = conv_info
+        
+        return stats
+
     def choose_action(self, x, training=True):
         """选择动作，支持epsilon衰减"""
         x = torch.unsqueeze(torch.FloatTensor(x), 0)
@@ -175,14 +319,21 @@ class DQN(object):
         
         self.train_count += 1
         
+        # 记录训练指标
+        self.record_training_metrics(loss, q_eval)
+
         # 每训练一定次数打印日志
         if self.train_count % 10 == 0:
-            logger.info('[INFO] Training step: {}, Loss: {:.4f}, Epsilon: {:.4f}, Memory size: {}'.format(
-                self.train_count, loss.item(), self.epsilon, valid_memory_size))
+            stats = self.get_training_stats()
+            logger.info('[INFO] Training step: {}, Loss: {:.4f}, Epsilon: {:.4f}, Avg Loss (recent): {:.4f}, Convergence: {}'.format(
+                self.train_count, loss.item(), self.epsilon, 
+                stats.get('avg_loss_recent', 0),
+                stats.get('convergence', {}).get('is_converged', False)))
         
         # 定期保存模型
         if self.train_count % 50 == 0:
             self.save_model()
+            self.save_training_history()  # 保存完整历史
 
     def save_model(self):
         """保存模型"""
@@ -239,6 +390,9 @@ def makeStep(dqn, env, state, action):
 
         # 存储经验
         dqn.store_transition(state, action, r, s_)
+
+        # 记录奖励到训练历史
+        dqn.record_reward(r)
 
         # 如果经验池有足够数据，进行训练
         if dqn.memory_counter >= config.LEARN_START_SIZE:
@@ -345,6 +499,28 @@ def status():
         'active_nodes': active_nodes
     })
 
+@app.route('/training_stats', methods=['GET'])
+def training_stats():
+    """获取训练统计信息"""
+    try:
+        stats = dqn.get_training_stats()
+        return jsonify(stats)
+    except Exception as e:
+        logger.error('[ERROR] Error getting training stats: {}'.format(e))
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/convergence', methods=['GET'])
+def convergence():
+    """检查模型收敛状态"""
+    try:
+        is_converged, info = dqn.check_convergence()
+        return jsonify({
+            'converged': is_converged,
+            'info': info
+        })
+    except Exception as e:
+        logger.error('[ERROR] Error checking convergence: {}'.format(e))
+        return jsonify({'error': str(e)}), 500
 if __name__ == "__main__":
     try:
         dqn = DQN()
