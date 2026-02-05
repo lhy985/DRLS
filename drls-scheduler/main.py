@@ -34,56 +34,10 @@ app = Flask(__name__)
 active_nodes = []
 node_addresses = []
 
-for node_config in config.NODES:
-    try:
-        host, port, node_name = node_config
-        # 测试HTTP连接是否可用
-        import requests
-        url = "http://{}:{}/health".format(host, port)
-        response = requests.get(url, timeout=5)
-        if response.status_code == 200:
-            node_addresses.append((host, port))
-            active_nodes.append(node_name)
-            logger.info("[INFO] 节点 {}:{} ({}) HTTP连接正常".format(host, port, node_name))
-        else:
-            logger.warning("[WARNING] 节点 {}:{} ({}) HTTP健康检查失败，状态码: {}".format(
-                host, port, node_name, response.status_code))
-    except requests.exceptions.RequestException as e:
-        logger.error("[ERROR] 无法连接到节点 {}:{} - HTTP请求失败: {}".format(
-            node_config[0], node_config[1], e))
-    except Exception as e:
-        logger.error("[ERROR] 节点配置错误 {}:{} - {}".format(node_config[0], node_config[1], e))
-
-if not node_addresses:
-    logger.warning("[WARNING] 没有可用的节点连接！")
-
 env = K8sEnv(max_count=config.ENV_MAX_COUNT)
 N_ACTIONS = env.action_space.n
 N_STATES = env.observation_space.shape[0]
 
-# 设置节点地址（支持动态节点数）
-if hasattr(env, 'set_node_addresses') and node_addresses:
-    env.set_node_addresses(*node_addresses)
-elif hasattr(env, 'setsocks') and node_addresses:
-    # 兼容旧接口：创建临时socket用于获取地址信息
-    # 注意：实际通信仍使用HTTP
-    temp_socks = []
-    for addr in node_addresses:
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(1)
-            sock.connect(addr)
-            temp_socks.append(sock)
-        except:
-            pass
-    if temp_socks:
-        env.setsocks(*temp_socks)
-        # 关闭临时socket
-        for sock in temp_socks:
-            try:
-                sock.close()
-            except:
-                pass
 
 class Net(nn.Module):
     """改进的DQN网络结构：增加隐藏层深度"""
@@ -399,23 +353,45 @@ class DQN(object):
             logger.info('[INFO] No saved model found, starting from scratch')
 
 class StepThread(threading.Thread):
-    def __init__(self, func, dqn, env, state, action):
+    def __init__(self, func, dqn, env, state, action, pod_req=None):
         threading.Thread.__init__(self)
         self.func = func
         self.dqn = dqn
         self.env = env
         self.state = state
         self.action = action
+        self.pod_req = pod_req
 
     def run(self):
         print('[INFO] Start the Step thread...')
-        self.func(self.dqn, self.env, self.state, self.action)
+        self.func(self.dqn, self.env, self.state, self.action, self.pod_req)
         print('[INFO] Exit the Step thread!')
 
-def makeStep(dqn, env, state, action):
-    """执行一步并训练模型"""
+def makeStep(dqn, env, state, action, pod_req=None):
+    """
+    执行一步并训练模型
+    :param dqn: DQN对象
+    :param env: 环境对象
+    :param state: 当前状态（40维）
+    :param action: 选择的动作（节点索引）
+    :param pod_req: Pod资源需求（8维），如果为None则从state中提取
+    """
     try:
-        s_, r, done, info = env.step(action)
+        # 如果未提供pod_req，从state中提取（后8维）
+        if pod_req is None and len(state) >= 40:
+            pod_req = state[32:40]
+        elif pod_req is None:
+            pod_req = [0.0] * 8
+        
+        # 调用step函数（需要更新env.step以接收pod_req参数）
+        # 注意：如果env.step不支持pod_req参数，这里需要适配
+        if hasattr(env, 'step') and 'pod_req' in env.step.__code__.co_varnames:
+            s_, r, done, info = env.step(action, pod_req)
+        else:
+            # 兼容旧版本：先设置Pod需求到state，再调用step
+            if len(env.state) >= 30:
+                env.state[24:30] = pod_req[:6] if len(pod_req) >= 6 else pod_req + [0.0] * (6 - len(pod_req))
+            s_, r, done, info = env.step(action)
 
         # 存储经验
         dqn.store_transition(state, action, r, s_)
@@ -474,11 +450,18 @@ def choose():
                 break
 
         # 构建完整状态向量（节点状态 + Pod资源需求）
-        if len(s) == 24:
-            s = s + s_pod
-        else:
-            s = list(s)
-            s[-6:] = s_pod
+        # 状态空间：24维（4节点*6指标） + 6维（Pod需求） = 30维
+        s = list(s) if hasattr(s, '__iter__') else []
+        
+        # 确保状态向量是30维
+        if len(s) < 30:
+            # 如果不足30维，补齐到30维
+            s = list(s) + [0.0] * (30 - len(s))
+        
+        # 更新后6维为Pod需求（确保s_pod是6维）
+        if len(s_pod) < 6:
+            s_pod = list(s_pod) + [0.0] * (6 - len(s_pod))
+        s[24:30] = s_pod[:6]
 
         # 选择动作
         a = dqn.choose_action(s, training=True)
@@ -494,8 +477,8 @@ def choose():
         with pod_action_lock:
             pod_action[podname] = action
 
-        # 异步执行step和训练
-        thread = StepThread(makeStep, dqn, env, s, a)
+        # 异步执行step和训练（传递Pod需求）
+        thread = StepThread(makeStep, dqn, env, s, a, s_pod)
         thread.daemon = True
         thread.start()
 
@@ -554,9 +537,19 @@ if __name__ == "__main__":
     try:
         dqn = DQN()
 
+        # 初始化环境节点名称（从config中获取）
+        try:
+            if hasattr(config, 'NODE_CAPACITIES'):
+                env.node_names = list(config.NODE_CAPACITIES.keys())[:4]
+            else:
+                env.node_names = ["node1", "node2", "node3", "node4"]
+        except:
+            env.node_names = ["node1", "node2", "node3", "node4"]
+
         s = env.reset()
 
         logger.info("[INFO] Environment initialize...")
+        logger.info("[INFO] Node names: {}".format(env.node_names))
         logger.info("[INFO] DQN will start training after collecting {} experiences".format(config.LEARN_START_SIZE))
         logger.info("[INFO] Active nodes: {}".format(active_nodes))
         logger.info("[INFO] Starting Flask server on {}:{}".format(config.FLASK_HOST, config.FLASK_PORT))

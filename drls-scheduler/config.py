@@ -31,20 +31,15 @@ METRICS_CSV_PATH = os.path.join(DATA_DIR, 'training_metrics.csv')
 # 确保数据目录存在
 os.makedirs(DATA_DIR, exist_ok=True)
 
-# 节点配置
-NODES = [
-    ("222.20.98.63", 5000, "node1"),
-    # ("192.168.1.116", 5000, "node2"),
-    # ("192.168.1.193", 5000, "node3"),
-    # ("192.168.1.199", 5000, "node4"),
-]
+# 节点数量
+NODE_SIZE = 4
 
-# Pod类型资源需求配置
+# Pod类型资源需求配置（6维：CPU, MEM, NET_IN, NET_OUT, GPU, LATENCY_SENSITIVITY）
 POD_RESOURCE_PROFILES = {
-    'video': [100.0, 23.0, 11.25, 2.49, 0.0, 1.54],   # [CPU, MEM, NET_IN, NET_OUT, DISK_READ, DISK_WRITE]
-    'net': [54.0, 46.2, 80.04, 71.4, 0.0, 1.58],
-    'disk': [100.0, 22.96, 12.6, 2.73, 0.0, 86.26],
-    'default': [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    'video': [80.0, 40.0, 10.0, 60.0, 85.0, 20.0],  # 高计算、高GPU、低延迟敏感
+    'net': [30.0, 20.0, 90.0, 90.0, 0.0, 80.0],     # 高带宽、高延迟敏感
+    'gpu': [50.0, 60.0, 10.0, 10.0, 95.0, 30.0],    # 纯GPU任务
+    'default': [20.0, 20.0, 10.0, 10.0, 0.0, 50.0]
 }
 
 # Flask配置
